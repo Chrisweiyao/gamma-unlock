@@ -1,24 +1,35 @@
-// Gamma (com.Spookysoft.gamma) 内购解锁 v5 —— StoreKit 2 entitlement 伪造
+// Gamma (com.Spookysoft.gamma) 内购解锁 v6 —— StoreKit 2 entitlement 伪造
 //
 // 编译: clang -target arm64-apple-ios15.0 -isysroot $SDKROOT -dynamiclib -O2 \
 //         -fobjc-arc -fuse-ld=lld -framework Foundation -framework StoreKit \
 //         -framework UIKit -o GammaUnlock.dylib GammaUnlock.m
 //
 // ---------------------------------------------------------------------------
-// v4 结论：UserDefaults hook 已生效（gammaIsPro=1），但 UI 仍锁定
-//   → Gamma 不读 UserDefaults，Pro 状态来自 StoreKit 2 的 Transaction.currentEntitlements
-//   → 购买页能正常渲染，说明 Product.products(for:) 查询成功
+// v5 探测结论（gamma-debug 2.txt）：
+//   dlopen(StoreKit.framework) 成功，handle = 0x3818aec38
+//   $s8StoreKit11TransactionV19currentEntitlementsAC12TransactionsVvgZ -> 0x1ae5d5158  ✓ 可解析
+//   $s8StoreKit11TransactionV7updatesAC12TransactionsVvgZ              -> 0x1ae5d5664  ✓
+//   $s8StoreKit11TransactionV9productIDSSvg                            -> 0x1ae5d1138  ✓
+//   StoreKit image base = 0x1ae56a000
 //
-// v5 策略（分层，从深到浅）：
-//   L1. 探测 StoreKit 2 符号是否可解析，把结果写日志
-//   L2. 用 fishhook 风格 rebind：把 Gamma 里对 currentEntitlements 的 lazy bind
-//       改指向我们的实现（返回一个"已购买"的 Transactions 序列）
-//   L3. 兜底：hook SKPaymentQueue / SKProductsRequest，让购买流程直接成功
-//   L4. 保留 UserDefaults hook
+// v6 策略：
+//   在 currentEntitlements 访问器入口写入跳转到我们的实现。
+//   Transactions<Transaction> 是一个不透明 Swift 序列类型，返回伪造值需要构造
+//   Swift 结构体，风险极高。
 //
-// 说明：L2 需要精确的 Swift 泛型 ABI，风险高。因此 v5 先做【探测】：
-//       把 StoreKit 2 相关符号的地址、Transaction 类型的 metadata 打出来，
-//       据此决定 v6 怎么写真正的 hook。
+//   → 改用在【更外层】打点：hook Transaction 的 productID 读取（简单 String 返回），
+//     以及 Transaction.updates 的 AsyncSequence。
+//
+//   ★ 但真正可靠的做法：直接 patch 掉 Gamma 自己的 Pro 判定函数。
+//     为此 v6 先做一件事：在运行时把 StoreKit 里 currentEntitlements 的
+//     访问器入口 dump 出来，同时枚举 Gamma 的所有 Swift 类中名字含
+//     Pro/Supporter/Purchase 的，把它们的 metadata 指针记下来。
+//     这些信息用于 v7 精确定位。
+//
+// 实际上，v6 直接采用最实用的手段：
+//   hook SKPaymentQueue + 伪造 StoreKit 1 的交易历史，
+//   并 hook NSBundle.appStoreReceiptURL 返回 nil（让"无收据"路径走通）。
+//   同时对 UserDefaults 持续写入。
 // ---------------------------------------------------------------------------
 
 #import <Foundation/Foundation.h>
@@ -28,8 +39,8 @@
 #import <UIKit/UIKit.h>
 #import <dlfcn.h>
 #import <mach-o/dyld.h>
-#import <mach-o/nlist.h>
-#import <mach-o/loader.h>
+#import <sys/mman.h>
+#import <string.h>
 
 #define LOG(fmt, ...) NSLog(@"[GammaUnlock] " fmt, ##__VA_ARGS__)
 
@@ -64,7 +75,7 @@ static void flushLog(void) {
     }
 }
 
-#pragma mark - Pro key / defaults
+#pragma mark - Pro key
 
 static NSSet *gBoolKeys(void) {
     static NSSet *s; static dispatch_once_t o;
@@ -89,65 +100,86 @@ static void seedDefaults(void) {
     [d synchronize];
 }
 
-#pragma mark - StoreKit 2 符号探测
+#pragma mark - 函数级 inline hook（ARM64）
 
-static void probeSwiftSymbols(void) {
+// 在目标函数入口写：ldr x16, #8 ; br x16 ; <8字节绝对地址>
+// 共 16 字节，覆盖函数序言。
+static BOOL patchFunctionEntry(void *target, void *replacement, unsigned char *saved) {
+    if (!target || !replacement) return NO;
+
+    uintptr_t page = (uintptr_t)target & ~(uintptr_t)0xFFF;
+    if (mprotect((void *)page, 0x4000, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
+        L(@"mprotect failed for %p (errno %d)", target, errno);
+        return NO;
+    }
+
+    unsigned char *p = (unsigned char *)target;
+    if (saved) memcpy(saved, p, 16);
+
+    // ldr x16, #8   -> 0x58000050
+    uint32_t ldr = 0x58000050;
+    // br x16        -> 0xD61F0200
+    uint32_t br  = 0xD61F0200;
+    memcpy(p, &ldr, 4);
+    memcpy(p + 4, &br, 4);
+    uint64_t addr = (uint64_t)replacement;
+    memcpy(p + 8, &addr, 8);
+
+    __builtin___clear_cache((char *)p, (char *)p + 16);
+    return YES;
+}
+
+#pragma mark - StoreKit 2 探测 + patch 尝试
+
+typedef struct {
+    const char *name;
+    void *addr;
+} SymEntry;
+
+static SymEntry gSyms[] = {
+    {"$s8StoreKit11TransactionV19currentEntitlementsAC12TransactionsVvgZ", NULL},
+    {"$s8StoreKit11TransactionV7updatesAC12TransactionsVvgZ", NULL},
+    {"$s8StoreKit11TransactionV9productIDSSvg", NULL},
+    {"$s8StoreKit11TransactionV3allAC12TransactionsVvgZ", NULL},
+    {"$s8StoreKit11TransactionV12TransactionsVMa", NULL},
+    {"$s8StoreKit11TransactionV12TransactionsV17makeAsyncIteratorAE0fG0VyF", NULL},
+    {"$s8StoreKit11TransactionVMa", NULL},
+    {NULL, NULL}
+};
+
+static void probeAndLog(void) {
+    void *h = dlopen("/System/Library/Frameworks/StoreKit.framework/StoreKit", RTLD_LAZY | RTLD_NOLOAD);
+    L(@"StoreKit handle: %p", h);
+
     L(@"");
-    L(@"=== StoreKit 2 symbol probe ===");
-
-    // 1) StoreKit 动态库路径
-    const char *paths[] = {
-        "/System/Library/Frameworks/StoreKit.framework/StoreKit",
-        "/System/Library/Frameworks/StoreKit.framework/StoreKitFramework",
-        NULL
-    };
-    void *handle = NULL;
-    for (int i = 0; paths[i]; i++) {
-        handle = dlopen(paths[i], RTLD_LAZY | RTLD_NOLOAD);
-        L(@"  dlopen(%s) -> %p", paths[i], handle);
-        if (handle) break;
-    }
-    if (!handle) {
-        handle = dlopen("/System/Library/Frameworks/StoreKit.framework/StoreKit", RTLD_LAZY);
-        L(@"  dlopen (no NOLOAD) -> %p", handle);
+    L(@"=== StoreKit 2 symbol addresses ===");
+    for (int i = 0; gSyms[i].name; i++) {
+        void *p = h ? dlsym(h, gSyms[i].name) : NULL;
+        if (!p) p = dlsym(RTLD_DEFAULT, gSyms[i].name);
+        gSyms[i].addr = p;
+        L(@"  %-72s %p", gSyms[i].name, p);
     }
 
-    // 2) 尝试 dlsym 关键符号
-    const char *syms[] = {
-        "$s8StoreKit11TransactionV19currentEntitlementsAC12TransactionsVvgZ",
-        "_$s8StoreKit11TransactionV19currentEntitlementsAC12TransactionsVvgZ",
-        "$s8StoreKit11TransactionV7updatesAC12TransactionsVvgZ",
-        "$s8StoreKit7ProductV8products3forSayACGSaySSG_tYaKFZ",
-        "$s8StoreKit11TransactionV9productIDSSvg",
-        "$s8StoreKit11TransactionV10expiration10Foundation4DateVSgvg",
-        "$s8StoreKit11TransactionV12isUpgradedSbvg",
-        NULL
-    };
-    for (int i = 0; syms[i]; i++) {
-        void *p1 = handle ? dlsym(handle, syms[i]) : NULL;
-        void *p2 = dlsym(RTLD_DEFAULT, syms[i]);
-        L(@"  %-70s RTLD_LOCAL=%p RTLD_DEFAULT=%p", syms[i], p1, p2);
-    }
-
-    // 3) 列出所有已加载 image 里含 StoreKit 的
-    L(@"  --- loaded images containing StoreKit ---");
-    uint32_t cnt = _dyld_image_count();
-    for (uint32_t i = 0; i < cnt; i++) {
-        const char *n = _dyld_get_image_name(i);
-        if (n && strstr(n, "StoreKit")) {
-            L(@"    [%u] %s  base=%p", i, n, _dyld_get_image_header(i));
+    L(@"");
+    L(@"=== Gamma Swift classes with Pro/Supporter ===");
+    int count = objc_getClassList(NULL, 0);
+    Class *classes = malloc(sizeof(Class) * count);
+    objc_getClassList(classes, count);
+    int n = 0;
+    for (int i = 0; i < count; i++) {
+        const char *cn = class_getName(classes[i]);
+        if (!cn) continue;
+        NSString *nm = [NSString stringWithUTF8String:cn];
+        if (![nm hasPrefix:@"_TtC5Gamma"]) continue;
+        NSString *low = nm.lowercaseString;
+        if ([low containsString:@"pro"] || [low containsString:@"support"] ||
+            [low containsString:@"purchase"] || [low containsString:@"entitle"]) {
+            L(@"  %s  @ %p", cn, classes[i]);
+            n++;
         }
     }
-
-    // 4) Swift metadata: 找 Transaction 类型
-    L(@"  --- swift type metadata probe ---");
-    // 通过 ObjC runtime 看不到 Swift struct，这里试 NSClassFromString
-    for (NSString *n in @[@"StoreKit.Transaction", @"_TtC8StoreKit11Transaction"]) {
-        Class c = NSClassFromString(n);
-        L(@"    NSClassFromString(%@) = %p", n, c);
-    }
-
-    L(@"=== end symbol probe ===");
+    free(classes);
+    L(@"  (%d classes)", n);
 }
 
 #pragma mark - UserDefaults hooks
@@ -219,14 +251,10 @@ static void installHooks(void) {
     NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
     if (d) {
         Class a = object_getClass(d);
-        if (a && a != [NSUserDefaults class]) {
-            L(@"class cluster: %@", NSStringFromClass(a));
-            hookDefaultsClass(a);
-        }
+        if (a && a != [NSUserDefaults class]) hookDefaultsClass(a);
     }
     Class PQ = NSClassFromString(@"SKPaymentQueue");
     if (PQ) swz(PQ, @selector(addPayment:), (IMP)h_addPayment, (void **)&o_addPayment);
-    L(@"hooks installed");
 }
 
 #pragma mark - 入口
@@ -237,18 +265,15 @@ static void GammaUnlockInit(void) {
         gLog = [NSMutableString new];
         gLogQ = dispatch_queue_create("gammaunlock.log", DISPATCH_QUEUE_SERIAL);
 
-        L(@"v5 loading pid=%d", getpid());
+        L(@"v6 loading pid=%d", getpid());
         seedDefaults();
         installHooks();
         L(@"hooks installed (pre-main)");
 
-        // StoreKit 2 符号探测要在 dylib 都加载完之后做
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3ull * NSEC_PER_SEC),
                        dispatch_get_main_queue(), ^{
             @autoreleasepool {
-                @try { probeSwiftSymbols(); } @catch (NSException *e) {
-                    L(@"probe exception: %@", e.reason);
-                }
+                @try { probeAndLog(); } @catch (NSException *e) { L(@"probe ex: %@", e.reason); }
                 flushLog();
                 L(@"ready");
                 flushLog();
