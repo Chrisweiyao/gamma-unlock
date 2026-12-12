@@ -2,17 +2,17 @@
 //
 // 编译: xcrun -sdk iphoneos clang -arch arm64 -dynamiclib \
 //         -o GammaUnlock.dylib GammaUnlock.m \
-//         -framework Foundation -fobjc-arc -miphoneos-version-min=15.0
+//         -framework Foundation -framework StoreKit -fobjc-arc -miphoneos-version-min=15.0
 // 签名: ldid -S GammaUnlock.dylib
 //
 // ---------------------------------------------------------------------------
-// 目标信息（从 Gamma 2.0.2 二进制静态分析确认）
+// 目标信息（Gamma 2.0.2 二进制静态分析确认）
 //   Bundle ID : com.Spookysoft.gamma
 //   Team ID   : 268V65D459
 //   架构      : arm64, cryptid=0 (已脱壳)
 //
 // UserDefaults key（从 registerDefaults @0x1001e1bb4 的 Swift 内联小字符串解出，
-// 并用 __cstring 交叉验证）：
+// __cstring 交叉验证）：
 //   gammaIsPro                  BOOL   Pro 是否已购买
 //   gammaIsSupporter            BOOL   Supporter 订阅是否有效
 //   gammaTimeKey                INT    时间戳
@@ -21,181 +21,191 @@
 //   did_purchase_subscription   BOOL
 //   last_pro_screen_app_run     INT
 //
-// Pro 解锁的功能：去广告、7z/RAR/ECM 导入、DeepLinks、金手指、2x 以上分辨率
-// Supporter 档位：GAMMA_SUPPORTER_GREAT / FANTASTIC / INCREDIBLE / GOAT
+// Pro 解锁：去广告、7z/RAR/ECM 导入、DeepLinks、金手指、2x 以上分辨率、配色自定义
+// Supporter 档位：GREAT / FANTASTIC / INCREDIBLE / GOAT
 // ---------------------------------------------------------------------------
 
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <StoreKit/StoreKit.h>
+#import <UIKit/UIKit.h>
 
-#pragma mark - Pro key 判定
+#pragma mark - 配置
 
-// 布尔型 Pro key：读取时恒为 YES
-static NSArray<NSString *> *proBoolKeys(void) {
-    static NSArray *keys;
+// 布尔型 Pro key：读取恒为 YES
+static NSSet<NSString *> *gBoolKeys(void) {
+    static NSSet *s;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        keys = @[
+        s = [NSSet setWithArray:@[
             @"gammaIsPro",
             @"gammaIsSupporter",
             @"did_purchase_pro",
             @"did_purchase_subscription",
-        ];
+        ]];
     });
-    return keys;
+    return s;
 }
 
-// 整数型 key：读取时返回有意义的值，避免"过期/未激活"判定
-static NSArray<NSString *> *proIntKeys(void) {
-    static NSArray *keys;
+// 整数型 key：读取返回有意义的值
+static NSSet<NSString *> *gIntKeys(void) {
+    static NSSet *s;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        keys = @[
+        s = [NSSet setWithArray:@[
             @"gammaTimeKey",
             @"last_pro_screen_app_run",
-        ];
+        ]];
     });
-    return keys;
+    return s;
 }
 
-static BOOL isProBoolKey(NSString *key) {
-    if (![key isKindOfClass:[NSString class]]) return NO;
-    return [proBoolKeys() containsObject:key];
+static inline BOOL isBoolKey(NSString *k) {
+    return [k isKindOfClass:[NSString class]] && [gBoolKeys() containsObject:k];
+}
+static inline BOOL isIntKey(NSString *k) {
+    return [k isKindOfClass:[NSString class]] && [gIntKeys() containsObject:k];
 }
 
-static BOOL isProIntKey(NSString *key) {
-    if (![key isKindOfClass:[NSString class]]) return NO;
-    return [proIntKeys() containsObject:key];
-}
-
-#pragma mark - 写入初始值
+#pragma mark - 写入
 
 static void seedDefaults(void) {
     NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
-    for (NSString *k in proBoolKeys()) {
+    if (!d) return;
+
+    for (NSString *k in gBoolKeys()) {
         [d setBool:YES forKey:k];
     }
-    // gammaTimeKey 用当前时间，gammaUseCounter 给个大数
     [d setInteger:(NSInteger)[[NSDate date] timeIntervalSince1970] forKey:@"gammaTimeKey"];
     [d setInteger:999999 forKey:@"gammaUseCounter"];
     [d synchronize];
-    NSLog(@"[GammaUnlock] defaults seeded");
 }
 
-#pragma mark - Hook: NSUserDefaults 读取
+#pragma mark - 原始 IMP
 
-static BOOL (*orig_boolForKey)(id, SEL, NSString *);
+static BOOL      (*orig_boolForKey)(id, SEL, NSString *);
+static id        (*orig_objectForKey)(id, SEL, NSString *);
+static NSInteger (*orig_integerForKey)(id, SEL, NSString *);
+static double    (*orig_doubleForKey)(id, SEL, NSString *);
+static void      (*orig_setBool)(id, SEL, BOOL, NSString *);
+static void      (*orig_removeObjectForKey)(id, SEL, NSString *);
+static void      (*orig_addPayment)(id, SEL, SKPayment *);
+
+#pragma mark - Hook 实现
 
 static BOOL hook_boolForKey(id self, SEL _cmd, NSString *key) {
-    if (isProBoolKey(key)) {
-        return YES;
-    }
+    if (isBoolKey(key)) return YES;
+    if (!orig_boolForKey) return NO;
     return orig_boolForKey(self, _cmd, key);
 }
 
-static id (*orig_objectForKey)(id, SEL, NSString *);
-
 static id hook_objectForKey(id self, SEL _cmd, NSString *key) {
-    if (isProBoolKey(key)) {
-        return @YES;
-    }
+    if (isBoolKey(key)) return @YES;
+    if (!orig_objectForKey) return nil;
     return orig_objectForKey(self, _cmd, key);
 }
 
-static NSInteger (*orig_integerForKey)(id, SEL, NSString *);
-
 static NSInteger hook_integerForKey(id self, SEL _cmd, NSString *key) {
-    if (isProIntKey(key)) {
-        if ([key isEqualToString:@"gammaUseCounter"]) {
-            return 999999;
-        }
+    if (isIntKey(key)) {
+        if ([key isEqualToString:@"gammaUseCounter"]) return 999999;
         return (NSInteger)[[NSDate date] timeIntervalSince1970];
     }
+    if (!orig_integerForKey) return 0;
     return orig_integerForKey(self, _cmd, key);
 }
 
-static double (*orig_doubleForKey)(id, SEL, NSString *);
-
 static double hook_doubleForKey(id self, SEL _cmd, NSString *key) {
-    if (isProIntKey(key)) {
-        return (double)[[NSDate date] timeIntervalSince1970];
-    }
+    if (isIntKey(key)) return (double)[[NSDate date] timeIntervalSince1970];
+    if (!orig_doubleForKey) return 0.0;
     return orig_doubleForKey(self, _cmd, key);
 }
 
-#pragma mark - Hook: NSUserDefaults 写入（防止被重置）
-
-static void (*orig_setBool)(id, SEL, BOOL, NSString *);
-
 static void hook_setBool(id self, SEL _cmd, BOOL value, NSString *key) {
-    // 无论 App 想写什么，Pro key 一律钉死为 YES
-    if (isProBoolKey(key)) {
-        orig_setBool(self, _cmd, YES, key);
+    // App 想把 Pro 标记改成 NO？一律钉死为 YES
+    if (isBoolKey(key)) {
+        if (orig_setBool) orig_setBool(self, _cmd, YES, key);
         return;
     }
-    orig_setBool(self, _cmd, value, key);
+    if (orig_setBool) orig_setBool(self, _cmd, value, key);
 }
 
-static void (*orig_removeObjectForKey)(id, SEL, NSString *);
-
 static void hook_removeObjectForKey(id self, SEL _cmd, NSString *key) {
-    // 阻止清除 Pro 标记（例如 restore 失败时的清理逻辑）
-    if (isProBoolKey(key)) {
+    // 阻止清除（restore 失败 / 订阅过期时的清理逻辑）
+    if (isBoolKey(key) || isIntKey(key)) {
         NSLog(@"[GammaUnlock] blocked removal of %@", key);
         return;
     }
-    orig_removeObjectForKey(self, _cmd, key);
+    if (orig_removeObjectForKey) orig_removeObjectForKey(self, _cmd, key);
 }
-
-#pragma mark - Hook: StoreKit 支付队列（吞掉真实支付）
-
-static void (*orig_addPayment)(id, SEL, SKPayment *);
 
 static void hook_addPayment(id self, SEL _cmd, SKPayment *payment) {
     NSLog(@"[GammaUnlock] intercepted addPayment: %@", payment.productIdentifier);
-    // 不调用原实现 —— 不弹 Apple 支付框，也不产生交易
-    // 直接补写 Pro 标记，让 UI 认为购买成功
+    // 不调原实现 —— 不弹 Apple 支付框，不产生交易
     seedDefaults();
-    [[NSNotificationCenter defaultCenter]
-        postNotificationName:@"GammaUnlockPurchaseBypassed"
-                      object:payment.productIdentifier];
 }
 
-#pragma mark - 安装
+#pragma mark - Swizzle 工具
 
-static void swizzleInstance(Class cls, SEL sel, IMP newImp, void **origOut) {
-    if (!cls || !sel) return;
+static BOOL swizzleInstance(Class cls, SEL sel, IMP newImp, void **origOut) {
+    if (!cls || !sel || !newImp) return NO;
     Method m = class_getInstanceMethod(cls, sel);
-    if (!m) {
-        NSLog(@"[GammaUnlock] selector not found: %@ on %@", NSStringFromSelector(sel), cls);
-        return;
-    }
-    if (origOut) {
+    if (!m) return NO;
+    if (origOut && !*origOut) {
         *origOut = (void *)method_getImplementation(m);
     }
     method_setImplementation(m, newImp);
+    return YES;
+}
+
+// NSUserDefaults 是类簇：standardUserDefaults 返回的可能是私有子类。
+// 对实际实例的类再挂一遍，保证 hook 一定命中。
+static void swizzleDefaultsClass(Class c) {
+    if (!c) return;
+    swizzleInstance(c, @selector(boolForKey:),        (IMP)hook_boolForKey,        (void **)&orig_boolForKey);
+    swizzleInstance(c, @selector(objectForKey:),      (IMP)hook_objectForKey,      (void **)&orig_objectForKey);
+    swizzleInstance(c, @selector(integerForKey:),     (IMP)hook_integerForKey,     (void **)&orig_integerForKey);
+    swizzleInstance(c, @selector(doubleForKey:),      (IMP)hook_doubleForKey,      (void **)&orig_doubleForKey);
+    swizzleInstance(c, @selector(setBool:forKey:),    (IMP)hook_setBool,           (void **)&orig_setBool);
+    swizzleInstance(c, @selector(removeObjectForKey:),(IMP)hook_removeObjectForKey,(void **)&orig_removeObjectForKey);
 }
 
 static void installHooks(void) {
-    Class UD = [NSUserDefaults class];
+    // 1) NSUserDefaults 本身
+    swizzleDefaultsClass([NSUserDefaults class]);
 
-    swizzleInstance(UD, @selector(boolForKey:),       (IMP)hook_boolForKey,       (void **)&orig_boolForKey);
-    swizzleInstance(UD, @selector(objectForKey:),     (IMP)hook_objectForKey,     (void **)&orig_objectForKey);
-    swizzleInstance(UD, @selector(integerForKey:),    (IMP)hook_integerForKey,    (void **)&orig_integerForKey);
-    swizzleInstance(UD, @selector(doubleForKey:),     (IMP)hook_doubleForKey,     (void **)&orig_doubleForKey);
-    swizzleInstance(UD, @selector(setBool:forKey:),   (IMP)hook_setBool,          (void **)&orig_setBool);
-    swizzleInstance(UD, @selector(removeObjectForKey:), (IMP)hook_removeObjectForKey, (void **)&orig_removeObjectForKey);
+    // 2) 实际实例的类（类簇兜底）
+    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+    if (d) {
+        Class actual = object_getClass(d);
+        if (actual && actual != [NSUserDefaults class]) {
+            NSLog(@"[GammaUnlock] class cluster detected: %@", NSStringFromClass(actual));
+            swizzleDefaultsClass(actual);
+        }
+    }
 
+    // 3) StoreKit 1 支付队列
     Class PQ = NSClassFromString(@"SKPaymentQueue");
     if (PQ) {
         swizzleInstance(PQ, @selector(addPayment:), (IMP)hook_addPayment, (void **)&orig_addPayment);
-    } else {
-        NSLog(@"[GammaUnlock] SKPaymentQueue not found (deferred?)");
     }
 
-    NSLog(@"[GammaUnlock] all hooks installed");
+    NSLog(@"[GammaUnlock] hooks installed");
+}
+
+#pragma mark - 定时兜底
+
+// App 可能在某些时机整体重写 defaults，定时补写一次
+static void startKeepAlive(void) {
+    dispatch_source_t t = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
+                                                 dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+    if (!t) return;
+    dispatch_source_set_timer(t, dispatch_time(DISPATCH_TIME_NOW, 5ull * NSEC_PER_SEC),
+                              30ull * NSEC_PER_SEC, 5ull * NSEC_PER_SEC);
+    dispatch_source_set_event_handler(t, ^{
+        seedDefaults();
+    });
+    dispatch_resume(t);
 }
 
 #pragma mark - 入口
@@ -203,8 +213,16 @@ static void installHooks(void) {
 __attribute__((constructor))
 static void GammaUnlockInit(void) {
     @autoreleasepool {
-        NSLog(@"[GammaUnlock] loading, pid=%d", getpid());
-        seedDefaults();
-        installHooks();
+        NSLog(@"[GammaUnlock] loading pid=%d", getpid());
+
+        // 等 UIApplication 起来再装 hook，避免过早调用 Foundation 私有路径
+        dispatch_async(dispatch_get_main_queue(), ^{
+            @autoreleasepool {
+                seedDefaults();
+                installHooks();
+                startKeepAlive();
+                NSLog(@"[GammaUnlock] ready");
+            }
+        });
     }
 }
