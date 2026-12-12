@@ -24,25 +24,27 @@ jobs:
           set -e
           curl -fL -o sdk.tar.xz \
             https://github.com/theos/sdks/releases/download/master-146e41f/iPhoneOS15.6.sdk.tar.xz
-          ls -la sdk.tar.xz
           mkdir -p "$HOME/sdks"
           tar -xJf sdk.tar.xz -C "$HOME/sdks"
           SDKROOT="$(find "$HOME/sdks" -maxdepth 2 -name 'iPhoneOS15.6.sdk' -type d | head -1)"
           if [ -z "$SDKROOT" ]; then echo "SDK not found"; exit 1; fi
           echo "SDKROOT=$SDKROOT" >> "$GITHUB_ENV"
           echo "resolved: $SDKROOT"
-          ls "$SDKROOT" | head
+          test -f "$SDKROOT/usr/include/unistd.h" && echo "unistd.h OK"
+          test -f "$SDKROOT/usr/include/stdlib.h" && echo "stdlib.h OK"
+          test -f "$SDKROOT/System/Library/Frameworks/UIKit.framework/Headers/UIKit.h" && echo "UIKit.h OK"
 
       - name: Fetch ldid
         run: |
           curl -fL -o ldid \
             https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus8/ldid_linux_x86_64
           chmod +x ldid
-          ./ldid -h 2>&1 | head -3 || true
 
       - name: Compile dylib
+        id: compile
         run: |
-          set -e
+          set +e
+          echo "=== SDKROOT=$SDKROOT ==="
           clang -target arm64-apple-ios15.0 \
             -isysroot "$SDKROOT" \
             -dynamiclib \
@@ -53,22 +55,32 @@ jobs:
             -framework StoreKit \
             -framework UIKit \
             -o GammaUnlock.dylib \
-            GammaUnlock.m
-          echo "--- built ---"
-          ls -la GammaUnlock.dylib
-          file GammaUnlock.dylib
+            GammaUnlock.m > compile.log 2>&1
+          RC=$?
+          echo "exit code: $RC"
+          cat compile.log
+          if [ $RC -ne 0 ]; then
+            echo "BUILD_FAILED=1" >> "$GITHUB_ENV"
+          fi
+          exit $RC
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: compile-error-log
+          path: compile.log
+          if-no-files-found: warn
 
       - name: Sign dylib
         run: |
           ./ldid -S GammaUnlock.dylib
           echo "signed"
-          ./ldid -e GammaUnlock.dylib | head -20 || true
 
       - name: Verify
         run: |
           file GammaUnlock.dylib
-          echo "--- load commands ---"
-          llvm-objdump --macho --private-headers GammaUnlock.dylib | head -60 || true
+          ls -la GammaUnlock.dylib
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4

@@ -130,13 +130,15 @@ static void probeAndLog(void) {
         void *p = h ? dlsym(h, gSyms[i].name) : NULL;
         if (!p) p = dlsym(RTLD_DEFAULT, gSyms[i].name);
         gSyms[i].addr = p;
-        L(@"  %-72s %p", gSyms[i].name, p);
+        NSString *n = [NSString stringWithUTF8String:gSyms[i].name];
+        L(@"  %@ -> %p", n, p);
     }
 
     L(@"");
     L(@"=== Gamma Swift classes with Pro/Supporter ===");
     int count = objc_getClassList(NULL, 0);
-    Class *classes = malloc(sizeof(Class) * count);
+    Class *classes = (Class *)malloc(sizeof(Class) * count);
+    if (!classes) return;
     objc_getClassList(classes, count);
     int n = 0;
     for (int i = 0; i < count; i++) {
@@ -147,7 +149,7 @@ static void probeAndLog(void) {
         NSString *low = nm.lowercaseString;
         if ([low containsString:@"pro"] || [low containsString:@"support"] ||
             [low containsString:@"purchase"] || [low containsString:@"entitle"]) {
-            L(@"  %s  @ %p", cn, classes[i]);
+            L(@"  %@ @ %p", nm, classes[i]);
             n++;
         }
     }
