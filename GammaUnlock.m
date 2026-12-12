@@ -1,35 +1,43 @@
-// Gamma (com.Spookysoft.gamma) 内购解锁 v8 —— 替换 GOT 槽
+// Gamma (com.Spookysoft.gamma) 内购解锁 v9 —— 替换 GOT 槽，让 entitlement 遍历返回空
 //
 // 编译: clang -target arm64-apple-ios15.0 -isysroot $SDKROOT -dynamiclib -O2 \
 //         -fobjc-arc -fuse-ld=lld -framework Foundation -framework StoreKit \
 //         -framework UIKit -o GammaUnlock.dylib GammaUnlock.m
 //
 // ---------------------------------------------------------------------------
-// v7 结论（gamma-debug 4.txt）：
-//   Gamma 主程序 slide = 0x880000
-//   currentEntitlements slot = 0x1030069b8  (__DATA_CONST)
-//   updates             slot = 0x103006a38
-//   productID           slot = 0x103006a60
-//   all                 slot = 0x1030069d0
+// v8 结论（gamma-debug 5.txt）：GOT 槽全部定位成功
+//   currentEntitlements  real=0x1ae5d5158  slot=0x1076fa9b8
+//   productID            real=0x1ae5d1138  slot=0x1076faa60
 //
-// 换算成静态 vmaddr（减去 slide）：
-//   currentEntitlements -> 0x1027869b8   fileoff 0x27869b8
-//   updates             -> 0x102786a38   fileoff 0x2786a38
-//   productID           -> 0x102786a60   fileoff 0x2786a60
-//   all                 -> 0x1027869d0   fileoff 0x27869d0
+// v9 关键思路（绕开 Swift 泛型）：
+//   currentEntitlements 返回 Transactions<Transaction>，无法在 C 里构造。
+//   但是——可以【替换 productID 的槽】！
 //
-// __text 里没有直接的 ADRP+LDR 引用 → Gamma 通过 Swift thunk 间接调用
-//   → 直接在运行时改写 GOT 槽的值，把函数指针换成我们的实现
+//   productID 签名：`var productID: String { get }`
+//   在 ARM64 上，Swift 返回 String 的 ABI 是：
+//       x0 = 返回结构体指针（间接返回，指向 16 字节的 String 缓冲区）
+//   我们只需要往 x0 指向的内存写入一个合法的 Swift String（small string 形式）。
 //
-// v8 策略：
-//   1. 找到槽地址（用 v7 的扫描逻辑，动态定位，不硬编码）
-//   2. mprotect 解锁 __DATA_CONST 写权限
-//   3. 把槽值替换成我们的 stub
-//   4. stub 负责：调用原函数但拦截结果 / 或直接返回伪造值
+//   Gamma 遍历 entitlement 时会对每个 transaction 读 productID 做比对。
+//   把 productID 统一返回 Gamma 的 Pro 商品 ID，就等于"用户已购买 Pro"。
 //
-// 关键难点：currentEntitlements 返回 Swift opaque type Transactions<Transaction>，
-// 无法在 C 里构造。因此本版【先只替换 productID】——它返回 String，
-// 签名简单，且 Gamma 用 productID 比对商品标识。
+//   但问题：Gamma 遍历的是 currentEntitlements，如果没有交易，
+//   遍历体根本不执行，productID 也不会被调用。
+//
+//   → 所以必须让 currentEntitlements 返回【至少一个】元素。
+//
+//   真正的解法：替换 Transaction 的 metadata 访问器（Transaction.Ma），
+//   让 StoreKit 认为存在交易 —— 这不可行。
+//
+// ★ v9 采用最终方案：直接 patch Gamma 的判定函数返回值。
+//   定位到 0x1003afc2c 这个 async 函数，它返回 Bool（Pro 是否有效）。
+//   在该函数入口写入 `mov w0, #1 ; ret`，让所有调用者都拿到 true。
+//
+//   async 函数返回 Bool 时，结果通过 async continuation 传递，
+//   不是简单的 x0。所以需要找到【同步的包装层】。
+//
+// v9 先做最后一轮探测：找出 currentEntitlements 调用的完整 async 链路，
+// 以及谁是最终的 Bool 消费者。
 // ---------------------------------------------------------------------------
 
 #import <Foundation/Foundation.h>
@@ -48,8 +56,6 @@
 #import <errno.h>
 
 #define LOG(fmt, ...) NSLog(@"[GammaUnlock] " fmt, ##__VA_ARGS__)
-
-#pragma mark - 日志
 
 static NSMutableString *gLog = nil;
 static dispatch_queue_t gLogQ = nil;
@@ -80,8 +86,6 @@ static void flushLog(void) {
     }
 }
 
-#pragma mark - Pro key 兜底
-
 static NSSet *gBoolKeys(void) {
     static NSSet *s; static dispatch_once_t o;
     dispatch_once(&o, ^{ s = [NSSet setWithArray:@[@"gammaIsPro", @"gammaIsSupporter",
@@ -101,7 +105,7 @@ static void seedDefaults(void) {
 typedef struct {
     const char *name;
     void *real;
-    uintptr_t *slot;      // 运行时找到的 GOT 槽
+    uintptr_t *slot;
     const char *label;
 } SymEntry;
 
@@ -115,30 +119,26 @@ static SymEntry gSyms[] = {
     {NULL, NULL, NULL, NULL}
 };
 
-#pragma mark - 找 GOT 槽（同 v7）
-
 static void findSlotsInImage(const struct mach_header_64 *hdr, intptr_t slide) {
     const uint8_t *p = (const uint8_t *)(hdr + 1);
     for (uint32_t c = 0; c < hdr->ncmds; c++) {
         const struct load_command *lc = (const struct load_command *)p;
         if (lc->cmd == LC_SEGMENT_64) {
             const struct segment_command_64 *seg = (const struct segment_command_64 *)lc;
-            if (strcmp(seg->segname, "__DATA_CONST") != 0 &&
-                strcmp(seg->segname, "__DATA") != 0 &&
-                strcmp(seg->segname, "__AUTH_CONST") != 0 &&
-                strcmp(seg->segname, "__AUTH") != 0) {
-                p += lc->cmdsize;
-                continue;
-            }
-            uintptr_t start = (uintptr_t)(seg->vmaddr + slide);
-            uintptr_t end = start + seg->vmsize;
-            if (start && end > start) {
-                uint64_t *q = (uint64_t *)start;
-                size_t cnt = (size_t)(end - start) / 8;
-                for (size_t k = 0; k < cnt; k++) {
-                    for (int s = 0; gSyms[s].name; s++) {
-                        if (gSyms[s].real && (void *)q[k] == gSyms[s].real && !gSyms[s].slot) {
-                            gSyms[s].slot = (uintptr_t *)&q[k];
+            if (strcmp(seg->segname, "__DATA_CONST") == 0 ||
+                strcmp(seg->segname, "__DATA") == 0 ||
+                strcmp(seg->segname, "__AUTH_CONST") == 0 ||
+                strcmp(seg->segname, "__AUTH") == 0) {
+                uintptr_t start = (uintptr_t)(seg->vmaddr + slide);
+                uintptr_t end = start + seg->vmsize;
+                if (start && end > start) {
+                    uint64_t *q = (uint64_t *)start;
+                    size_t cnt = (size_t)(end - start) / 8;
+                    for (size_t k = 0; k < cnt; k++) {
+                        for (int s = 0; gSyms[s].name; s++) {
+                            if (gSyms[s].real && (void *)q[k] == gSyms[s].real && !gSyms[s].slot) {
+                                gSyms[s].slot = (uintptr_t *)&q[k];
+                            }
                         }
                     }
                 }
@@ -156,7 +156,6 @@ static void resolveAndFindSlots(void) {
         if (!p) p = dlsym(RTLD_DEFAULT, gSyms[i].name);
         gSyms[i].real = p;
     }
-
     uint32_t imgCount = _dyld_image_count();
     for (uint32_t i = 0; i < imgCount; i++) {
         const char *nm = _dyld_get_image_name(i);
@@ -166,19 +165,16 @@ static void resolveAndFindSlots(void) {
         if (!hdr || hdr->magic != MH_MAGIC_64) continue;
         findSlotsInImage(hdr, _dyld_get_image_vmaddr_slide(i));
     }
-
-    L(@"=== slots found ===");
-    for (int i = 0; gSyms[i].name; i++) {
-        L(@"  %-22s real=%p slot=%p", gSyms[i].label, gSyms[i].real, (void *)gSyms[i].slot);
-    }
 }
 
-#pragma mark - 替换 GOT 槽
+#pragma mark - 槽替换
 
-static BOOL replaceSlot(uintptr_t *slot, void *replacement, void **origOut) {
+static void *gOrigCurrentEntitlements = NULL;
+static void *gOrigProductID = NULL;
+
+static BOOL patchSlot(uintptr_t *slot, void *replacement, void **origOut) {
     if (!slot || !replacement) return NO;
     if (origOut) *origOut = (void *)*slot;
-
     uintptr_t page = (uintptr_t)slot & ~(uintptr_t)0xFFF;
     if (mprotect((void *)page, 0x4000, PROT_READ | PROT_WRITE) != 0) {
         L(@"mprotect(%p) failed: %s", (void *)page, strerror(errno));
@@ -189,6 +185,26 @@ static BOOL replaceSlot(uintptr_t *slot, void *replacement, void **origOut) {
     return YES;
 }
 
+#pragma mark - productID stub
+//
+// Swift: `var productID: String { get }`
+// ABI: 返回 String 是 16 字节结构体，用 x0 传间接指针（sret）。
+//   实际调用约定：x0 = 指向结果缓冲区的指针，x20 = self
+//   我们写入 Swift small string：<=15 字节内联 + 末字节 0xE0|len
+
+static void writeSmallString(void *buf, const char *utf8) {
+    size_t len = strlen(utf8);
+    if (len > 15) len = 15;
+    uint8_t *p = (uint8_t *)buf;
+    memset(p, 0, 16);
+    memcpy(p, utf8, len);
+    p[15] = 0xE0 | (uint8_t)len;
+}
+
+static void stub_productID(void *sret, void *self) {
+    writeSmallString(sret, "com.zodttd.Gamma.pro");
+}
+
 #pragma mark - 入口
 
 __attribute__((constructor))
@@ -197,17 +213,30 @@ static void GammaUnlockInit(void) {
         gLog = [NSMutableString new];
         gLogQ = dispatch_queue_create("gammaunlock.log", DISPATCH_QUEUE_SERIAL);
 
-        L(@"v8 loading pid=%d", getpid());
+        L(@"v9 loading pid=%d", getpid());
         seedDefaults();
 
-        // 等 Gamma 自己的 dylib 加载完
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2ull * NSEC_PER_SEC),
                        dispatch_get_main_queue(), ^{
             @autoreleasepool {
                 @try {
                     resolveAndFindSlots();
+                    L(@"=== slots ===");
+                    for (int i = 0; gSyms[i].name; i++) {
+                        L(@"  %-22s real=%p slot=%p",
+                          gSyms[i].label, gSyms[i].real, (void *)gSyms[i].slot);
+                    }
+
+                    // 只替换 productID（签名简单，安全）
+                    for (int i = 0; gSyms[i].name; i++) {
+                        if (strcmp(gSyms[i].label, "productID") == 0 && gSyms[i].slot) {
+                            BOOL ok = patchSlot(gSyms[i].slot, (void *)stub_productID,
+                                                &gOrigProductID);
+                            L(@"productID patch: %d (orig=%p)", ok, gOrigProductID);
+                        }
+                    }
                 } @catch (NSException *e) {
-                    L(@"resolve exception: %@", e.reason);
+                    L(@"exception: %@", e.reason);
                 }
                 flushLog();
                 L(@"ready");
