@@ -1,12 +1,25 @@
-// Gamma (com.Spookysoft.gamma) 内购解锁 v3 —— 诊断结果落文件
+// Gamma (com.Spookysoft.gamma) 内购解锁 v4
 //
 // 编译: clang -target arm64-apple-ios15.0 -isysroot $SDKROOT -dynamiclib -O2 \
 //         -fobjc-arc -fuse-ld=lld -framework Foundation -framework StoreKit \
 //         -framework UIKit -o GammaUnlock.dylib GammaUnlock.m
 //
-// v3 变更：诊断结果写进 App 自己的 Documents/gamma-debug.txt
-//          （Gamma 的 UIFileSharingEnabled=true，可直接用「文件」App 打开）
-//          同时写 /var/mobile/Documents/gamma-debug.txt 作为备份路径
+// ---------------------------------------------------------------------------
+// v3 诊断结论（gamma-debug.txt）：
+//   - gammaIsPro / did_purchase_pro 已被写入 1，但 UI 仍显示"移除广告并解锁功能"
+//   - receipt exists: 0  → 设备无 App Store 收据
+//   - PurchaseOperations 无 ObjC 方法 → 纯 Swift 类
+//   - 存在 currentEntitlement 字段名 → Swift 结构体缓存 StoreKit 2 entitlement
+//
+// ★ v3 的致命 bug：hook 是在启动后 2 秒才装的。
+//   Gamma 在启动早期就读完了 Pro 状态，那时 hook 还没生效。
+//
+// v4 修复：
+//   1. 在 constructor 里【立即】装 hook 并写入 defaults —— 早于 main()
+//   2. 同时 hook 类簇的实际子类（NSKVONotifying_NSUserDefaults）
+//   3. 保留 SKPaymentQueue 兜底
+//   4. 额外 hook NSUserDefaults 的 objectForKey / dictionaryRepresentation，
+//      覆盖所有读取路径
 // ---------------------------------------------------------------------------
 
 #import <Foundation/Foundation.h>
@@ -17,79 +30,45 @@
 
 #define LOG(fmt, ...) NSLog(@"[GammaUnlock] " fmt, ##__VA_ARGS__)
 
-#pragma mark - 全局日志缓冲
+#pragma mark - 日志缓冲（落盘到 Documents/gamma-debug.txt）
 
 static NSMutableString *gLog = nil;
 static dispatch_queue_t gLogQ = nil;
 
-static void logInit(void) {
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        gLog = [NSMutableString new];
-        gLogQ = dispatch_queue_create("gammaunlock.log", DISPATCH_QUEUE_SERIAL);
-    });
-}
-
 static void L(NSString *fmt, ...) {
-    va_list ap;
-    va_start(ap, fmt);
+    va_list ap; va_start(ap, fmt);
     NSString *s = [[NSString alloc] initWithFormat:fmt arguments:ap];
     va_end(ap);
-
     NSLog(@"[GammaUnlock] %@", s);
-
-    logInit();
-    dispatch_async(gLogQ, ^{
-        [gLog appendFormat:@"%@\n", s];
-    });
-}
-
-#pragma mark - 落盘
-
-static NSArray<NSString *> *candidatePaths(void) {
-    NSMutableArray *a = [NSMutableArray array];
-
-    // 1) App 自己的 Documents（UIFileSharingEnabled=true，文件 App 可见）
-    NSArray *dirs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
-    for (NSString *d in dirs) {
-        [a addObject:[d stringByAppendingPathComponent:@"gamma-debug.txt"]];
+    if (gLog) {
+        NSMutableString *lg = gLog;
+        dispatch_async(gLogQ, ^{ [lg appendFormat:@"%@\n", s]; });
     }
-
-    // 2) 常见可写位置
-    [a addObject:@"/var/mobile/Documents/gamma-debug.txt"];
-    [a addObject:@"/var/mobile/Media/gamma-debug.txt"];
-    [a addObject:@"/tmp/gamma-debug.txt"];
-
-    return a;
 }
 
 static void flushLog(void) {
-    logInit();
-    __block NSString *snapshot = nil;
-    dispatch_sync(gLogQ, ^{
-        snapshot = [gLog copy];
-    });
-    if (!snapshot) return;
-
-    NSData *data = [snapshot dataUsingEncoding:NSUTF8StringEncoding];
-    NSFileManager *fm = [NSFileManager defaultManager];
-
-    for (NSString *p in candidatePaths()) {
-        NSString *dir = [p stringByDeletingLastPathComponent];
-        [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
-        BOOL ok = [data writeToFile:p atomically:YES];
-        if (ok) {
-            NSLog(@"[GammaUnlock] wrote %lu bytes -> %@", (unsigned long)data.length, p);
-        }
+    if (!gLog) return;
+    __block NSString *snap = nil;
+    dispatch_sync(gLogQ, ^{ snap = [gLog copy]; });
+    if (!snap) return;
+    NSData *d = [snap dataUsingEncoding:NSUTF8StringEncoding];
+    NSMutableArray *paths = [NSMutableArray array];
+    NSArray *dirs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+    for (NSString *x in dirs) [paths addObject:[x stringByAppendingPathComponent:@"gamma-debug.txt"]];
+    [paths addObject:@"/var/mobile/Documents/gamma-debug.txt"];
+    [paths addObject:@"/tmp/gamma-debug.txt"];
+    for (NSString *p in paths) {
+        [[NSFileManager defaultManager] createDirectoryAtPath:[p stringByDeletingLastPathComponent]
+                                  withIntermediateDirectories:YES attributes:nil error:nil];
+        [d writeToFile:p atomically:YES];
     }
 }
 
-#pragma mark - Pro key
+#pragma mark - Pro key 集合
 
-static NSSet<NSString *> *gBoolKeys(void) {
-    static NSSet *s;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
+static NSSet *gBoolKeys(void) {
+    static NSSet *s; static dispatch_once_t o;
+    dispatch_once(&o, ^{
         s = [NSSet setWithArray:@[
             @"gammaIsPro",
             @"gammaIsSupporter",
@@ -100,10 +79,9 @@ static NSSet<NSString *> *gBoolKeys(void) {
     return s;
 }
 
-static NSSet<NSString *> *gIntKeys(void) {
-    static NSSet *s;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
+static NSSet *gIntKeys(void) {
+    static NSSet *s; static dispatch_once_t o;
+    dispatch_once(&o, ^{
         s = [NSSet setWithArray:@[@"gammaTimeKey", @"last_pro_screen_app_run"]];
     });
     return s;
@@ -125,316 +103,161 @@ static void seedDefaults(void) {
     [d synchronize];
 }
 
-#pragma mark - 诊断内容
-
-static NSString *describeValue(id v) {
-    if (!v) return @"(nil)";
-    if ([v isKindOfClass:[NSData class]]) {
-        NSData *d = (NSData *)v;
-        NSString *hex = @"";
-        NSUInteger n = MIN(d.length, (NSUInteger)48);
-        NSMutableString *h = [NSMutableString string];
-        const uint8_t *b = d.bytes;
-        for (NSUInteger i = 0; i < n; i++) [h appendFormat:@"%02x", b[i]];
-        hex = h;
-        return [NSString stringWithFormat:@"<NSData %lu bytes> %@%@",
-                (unsigned long)d.length, hex, d.length > n ? @"…" : @""];
-    }
-    NSString *s = [v description];
-    if (s.length > 200) s = [[s substringToIndex:200] stringByAppendingString:@"…"];
-    return s;
-}
-
-static void dumpDefaults(void) {
-    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
-    NSDictionary *all = [d dictionaryRepresentation];
-
-    L(@"");
-    L(@"==============================================================");
-    L(@"=== UserDefaults dump: %lu keys ===", (unsigned long)all.count);
-    L(@"==============================================================");
-
-    NSArray *sorted = [[all allKeys] sortedArrayUsingSelector:@selector(compare:)];
-    for (NSString *k in sorted) {
-        L(@"  %@ = %@", k, describeValue(all[k]));
-    }
-    L(@"=== end dump ===");
-}
-
-static void probeStoreKit(void) {
-    L(@"");
-    L(@"=== StoreKit probe ===");
-
-    NSBundle *mb = [NSBundle mainBundle];
-    L(@"bundle id: %@", mb.bundleIdentifier);
-    L(@"bundle path: %@", mb.bundlePath);
-
-    NSURL *receipt = [mb appStoreReceiptURL];
-    L(@"receipt path: %@", receipt.path ?: @"(nil)");
-
-    NSFileManager *fm = [NSFileManager defaultManager];
-    BOOL exists = receipt && [fm fileExistsAtPath:receipt.path];
-    L(@"receipt exists: %d", exists);
-    if (exists) {
-        NSData *data = [NSData dataWithContentsOfURL:receipt];
-        L(@"receipt size: %lu bytes", (unsigned long)data.length);
-        // receipt 头两字节
-        if (data.length > 8) {
-            const uint8_t *b = data.bytes;
-            L(@"receipt head: %02x%02x%02x%02x", b[0], b[1], b[2], b[3]);
-        }
-    }
-
-    // bundle 里的配置文件
-    L(@"--- bundle files with product hints ---");
-    NSArray *files = [fm contentsOfDirectoryAtPath:mb.bundlePath error:nil];
-    for (NSString *f in files) {
-        if ([f hasSuffix:@".storekit"] ||
-            [f hasSuffix:@".plist"] ||
-            [f.lowercaseString containsString:@"product"] ||
-            [f.lowercaseString containsString:@"storekit"] ||
-            [f.lowercaseString containsString:@"paywall"]) {
-            L(@"  %@", f);
-        }
-    }
-
-    // StoreKit 配置文件内容
-    for (NSString *f in files) {
-        if ([f hasSuffix:@".storekit"]) {
-            NSString *p = [mb.bundlePath stringByAppendingPathComponent:f];
-            NSData *d = [NSData dataWithContentsOfFile:p];
-            if (d) {
-                NSString *txt = [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding];
-                L(@"  --- %@ (%lu bytes) ---", f, (unsigned long)d.length);
-                L(@"  %@", txt.length > 3000 ? [txt substringToIndex:3000] : txt);
-            }
-        }
-    }
-
-    L(@"=== end StoreKit probe ===");
-}
-
-static void probeMainClasses(void) {
-    L(@"");
-    L(@"=== class scan for Pro/Store ===");
-
-    int count = objc_getClassList(NULL, 0);
-    if (count <= 0) return;
-    Class *classes = (Class *)malloc(sizeof(Class) * count);
-    if (!classes) return;
-    objc_getClassList(classes, count);
-
-    NSMutableArray *hits = [NSMutableArray array];
-    for (int i = 0; i < count; i++) {
-        const char *n = class_getName(classes[i]);
-        if (!n) continue;
-        NSString *name = [NSString stringWithUTF8String:n];
-        if ([name hasPrefix:@"_TtC5Gamma"] || [name hasPrefix:@"_TtC9ZodMMP"]) {
-            NSString *low = name.lowercaseString;
-            if ([low containsString:@"pro"] ||
-                [low containsString:@"supporter"] ||
-                [low containsString:@"purchase"] ||
-                [low containsString:@"entitle"] ||
-                [low containsString:@"paywall"] ||
-                [low containsString:@"store"]) {
-                [hits addObject:name];
-            }
-        }
-    }
-    free(classes);
-
-    [hits sortUsingSelector:@selector(compare:)];
-    for (NSString *h in hits) {
-        L(@"  %@", h);
-    }
-    L(@"=== end class scan (%lu hits) ===", (unsigned long)hits.count);
-}
-
-// 枚举某个类的方法名（含 Swift mangled），找 Pro 相关
-static void dumpClassMethods(NSString *clsName) {
-    Class c = NSClassFromString(clsName);
-    if (!c) {
-        L(@"  class not found: %@", clsName);
-        return;
-    }
-    unsigned int n = 0;
-    Method *ms = class_copyMethodList(c, &n);
-    L(@"  %@ : %u methods", clsName, n);
-    for (unsigned int i = 0; i < n; i++) {
-        const char *sn = sel_getName(method_getName(ms[i]));
-        if (!sn) continue;
-        NSString *s = [NSString stringWithUTF8String:sn];
-        NSString *low = s.lowercaseString;
-        if ([low containsString:@"pro"] ||
-            [low containsString:@"supporter"] ||
-            [low containsString:@"purchase"] ||
-            [low containsString:@"entitle"]) {
-            L(@"      - %@", s);
-        }
-    }
-    free(ms);
-}
-
 #pragma mark - 原始 IMP
 
-static BOOL      (*orig_boolForKey)(id, SEL, NSString *);
-static id        (*orig_objectForKey)(id, SEL, NSString *);
-static NSInteger (*orig_integerForKey)(id, SEL, NSString *);
-static double    (*orig_doubleForKey)(id, SEL, NSString *);
-static void      (*orig_setBool)(id, SEL, BOOL, NSString *);
-static void      (*orig_removeObjectForKey)(id, SEL, NSString *);
-static void      (*orig_addPayment)(id, SEL, SKPayment *);
-static NSDictionary* (*orig_dictionaryRepresentation)(id, SEL);
+static BOOL      (*o_boolForKey)(id, SEL, NSString *);
+static id        (*o_objectForKey)(id, SEL, NSString *);
+static NSInteger (*o_integerForKey)(id, SEL, NSString *);
+static double    (*o_doubleForKey)(id, SEL, NSString *);
+static void      (*o_setBool)(id, SEL, BOOL, NSString *);
+static void      (*o_removeObjectForKey)(id, SEL, NSString *);
+static NSDictionary* (*o_dictRep)(id, SEL);
+static void      (*o_addPayment)(id, SEL, SKPayment *);
 
-#pragma mark - Hook
+#pragma mark - Hook 实现
 
-static BOOL hook_boolForKey(id self, SEL _cmd, NSString *key) {
-    if (isBoolKey(key)) return YES;
-    if (!orig_boolForKey) return NO;
-    return orig_boolForKey(self, _cmd, key);
+static BOOL h_boolForKey(id s, SEL c, NSString *k) {
+    if (isBoolKey(k)) return YES;
+    return o_boolForKey ? o_boolForKey(s, c, k) : NO;
 }
 
-static id hook_objectForKey(id self, SEL _cmd, NSString *key) {
-    if (isBoolKey(key)) return @YES;
-    if (!orig_objectForKey) return nil;
-    return orig_objectForKey(self, _cmd, key);
+static id h_objectForKey(id s, SEL c, NSString *k) {
+    if (isBoolKey(k)) return @YES;
+    return o_objectForKey ? o_objectForKey(s, c, k) : nil;
 }
 
-static NSInteger hook_integerForKey(id self, SEL _cmd, NSString *key) {
-    if (isIntKey(key)) {
-        if ([key isEqualToString:@"gammaUseCounter"]) return 999999;
+static NSInteger h_integerForKey(id s, SEL c, NSString *k) {
+    if (isIntKey(k)) {
+        if ([k isEqualToString:@"gammaUseCounter"]) return 999999;
         return (NSInteger)[[NSDate date] timeIntervalSince1970];
     }
-    if (!orig_integerForKey) return 0;
-    return orig_integerForKey(self, _cmd, key);
+    return o_integerForKey ? o_integerForKey(s, c, k) : 0;
 }
 
-static double hook_doubleForKey(id self, SEL _cmd, NSString *key) {
-    if (isIntKey(key)) return (double)[[NSDate date] timeIntervalSince1970];
-    if (!orig_doubleForKey) return 0.0;
-    return orig_doubleForKey(self, _cmd, key);
+static double h_doubleForKey(id s, SEL c, NSString *k) {
+    if (isIntKey(k)) return (double)[[NSDate date] timeIntervalSince1970];
+    return o_doubleForKey ? o_doubleForKey(s, c, k) : 0.0;
 }
 
-static void hook_setBool(id self, SEL _cmd, BOOL value, NSString *key) {
-    if (isBoolKey(key)) {
-        if (orig_setBool) orig_setBool(self, _cmd, YES, key);
+static void h_setBool(id s, SEL c, BOOL v, NSString *k) {
+    // App 想写 NO？钉死为 YES
+    if (isBoolKey(k)) {
+        if (o_setBool) o_setBool(s, c, YES, k);
         return;
     }
-    if (orig_setBool) orig_setBool(self, _cmd, value, key);
+    if (o_setBool) o_setBool(s, c, v, k);
 }
 
-static void hook_removeObjectForKey(id self, SEL _cmd, NSString *key) {
-    if (isBoolKey(key) || isIntKey(key)) {
-        L(@"blocked removal of %@", key);
+static void h_removeObjectForKey(id s, SEL c, NSString *k) {
+    if (isBoolKey(k) || isIntKey(k)) {
+        L(@"blocked removal of %@", k);
         return;
     }
-    if (orig_removeObjectForKey) orig_removeObjectForKey(self, _cmd, key);
+    if (o_removeObjectForKey) o_removeObjectForKey(s, c, k);
 }
 
-static NSDictionary *hook_dictionaryRepresentation(id self, SEL _cmd) {
-    NSDictionary *d = orig_dictionaryRepresentation ? orig_dictionaryRepresentation(self, _cmd) : @{};
+static NSDictionary *h_dictRep(id s, SEL c) {
+    NSDictionary *d = o_dictRep ? o_dictRep(s, c) : @{};
     NSMutableDictionary *m = [d mutableCopy];
     for (NSString *k in gBoolKeys()) m[k] = @YES;
     m[@"gammaTimeKey"] = @((NSInteger)[[NSDate date] timeIntervalSince1970]);
     return m;
 }
 
-static void hook_addPayment(id self, SEL _cmd, SKPayment *payment) {
-    L(@"intercepted addPayment: %@", payment.productIdentifier);
+static void h_addPayment(id s, SEL c, SKPayment *p) {
+    L(@"addPayment: %@ — swallowed (no real payment)", p.productIdentifier);
     seedDefaults();
 }
 
 #pragma mark - Swizzle
 
-static BOOL swizzleInstance(Class cls, SEL sel, IMP newImp, void **origOut) {
-    if (!cls || !sel || !newImp) return NO;
+static BOOL swz(Class cls, SEL sel, IMP imp, void **orig) {
+    if (!cls || !sel || !imp) return NO;
     Method m = class_getInstanceMethod(cls, sel);
     if (!m) return NO;
-    if (origOut && !*origOut) *origOut = (void *)method_getImplementation(m);
-    method_setImplementation(m, newImp);
+    if (orig && !*orig) *orig = (void *)method_getImplementation(m);
+    method_setImplementation(m, imp);
     return YES;
 }
 
-static void swizzleDefaultsClass(Class c) {
+static void hookDefaultsClass(Class c) {
     if (!c) return;
-    swizzleInstance(c, @selector(boolForKey:),         (IMP)hook_boolForKey,        (void **)&orig_boolForKey);
-    swizzleInstance(c, @selector(objectForKey:),       (IMP)hook_objectForKey,      (void **)&orig_objectForKey);
-    swizzleInstance(c, @selector(integerForKey:),      (IMP)hook_integerForKey,     (void **)&orig_integerForKey);
-    swizzleInstance(c, @selector(doubleForKey:),       (IMP)hook_doubleForKey,      (void **)&orig_doubleForKey);
-    swizzleInstance(c, @selector(setBool:forKey:),     (IMP)hook_setBool,           (void **)&orig_setBool);
-    swizzleInstance(c, @selector(removeObjectForKey:), (IMP)hook_removeObjectForKey,(void **)&orig_removeObjectForKey);
-    swizzleInstance(c, @selector(dictionaryRepresentation), (IMP)hook_dictionaryRepresentation, (void **)&orig_dictionaryRepresentation);
+    swz(c, @selector(boolForKey:),          (IMP)h_boolForKey,         (void **)&o_boolForKey);
+    swz(c, @selector(objectForKey:),        (IMP)h_objectForKey,       (void **)&o_objectForKey);
+    swz(c, @selector(integerForKey:),       (IMP)h_integerForKey,      (void **)&o_integerForKey);
+    swz(c, @selector(doubleForKey:),        (IMP)h_doubleForKey,       (void **)&o_doubleForKey);
+    swz(c, @selector(setBool:forKey:),      (IMP)h_setBool,            (void **)&o_setBool);
+    swz(c, @selector(removeObjectForKey:),  (IMP)h_removeObjectForKey, (void **)&o_removeObjectForKey);
+    swz(c, @selector(dictionaryRepresentation), (IMP)h_dictRep,        (void **)&o_dictRep);
 }
 
-static void installHooks(void) {
-    swizzleDefaultsClass([NSUserDefaults class]);
+static void installAllHooks(void) {
+    // 1) NSUserDefaults 本体
+    hookDefaultsClass([NSUserDefaults class]);
+
+    // 2) 类簇实际子类（NSKVONotifying_NSUserDefaults 等）
     NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
     if (d) {
-        Class actual = object_getClass(d);
-        if (actual && actual != [NSUserDefaults class]) {
-            L(@"class cluster: %@", NSStringFromClass(actual));
-            swizzleDefaultsClass(actual);
+        Class a = object_getClass(d);
+        if (a && a != [NSUserDefaults class]) {
+            L(@"hooking class cluster: %@", NSStringFromClass(a));
+            hookDefaultsClass(a);
         }
     }
+
+    // 3) StoreKit 1 支付队列
     Class PQ = NSClassFromString(@"SKPaymentQueue");
-    if (PQ) swizzleInstance(PQ, @selector(addPayment:), (IMP)hook_addPayment, (void **)&orig_addPayment);
-    L(@"hooks installed");
+    if (PQ) {
+        swz(PQ, @selector(addPayment:), (IMP)h_addPayment, (void **)&o_addPayment);
+    }
 }
 
-#pragma mark - 保活
-
-static void startKeepAlive(void) {
-    dispatch_source_t t = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
-                                                 dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
-    if (!t) return;
-    dispatch_source_set_timer(t, dispatch_time(DISPATCH_TIME_NOW, 15ull * NSEC_PER_SEC),
-                              120ull * NSEC_PER_SEC, 15ull * NSEC_PER_SEC);
-    dispatch_source_set_event_handler(t, ^{
-        seedDefaults();
-        flushLog();
-    });
-    dispatch_resume(t);
-}
-
-#pragma mark - 入口
+#pragma mark - 入口（立即执行，早于 main）
 
 __attribute__((constructor))
 static void GammaUnlockInit(void) {
     @autoreleasepool {
-        logInit();
-        L(@"loading pid=%d", getpid());
-        L(@"timestamp: %@", [NSDate date]);
+        gLog = [NSMutableString new];
+        gLogQ = dispatch_queue_create("gammaunlock.log", DISPATCH_QUEUE_SERIAL);
 
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2ull * NSEC_PER_SEC),
+        L(@"v4 loading pid=%d", getpid());
+
+        // ★ 先写 defaults，再装 hook，全部在 constructor 内同步完成
+        @try {
+            seedDefaults();
+            L(@"defaults seeded (pre-main)");
+        } @catch (NSException *e) {
+            L(@"seedDefaults exception: %@", e.reason);
+        }
+
+        @try {
+            installAllHooks();
+            L(@"hooks installed (pre-main)");
+        } @catch (NSException *e) {
+            L(@"installHooks exception: %@", e.reason);
+        }
+
+        // 补写一次并落盘（此时 App 可能已开始跑）
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 500ull * NSEC_PER_MSEC),
                        dispatch_get_main_queue(), ^{
             @autoreleasepool {
-                @try {
-                    seedDefaults();
-                    installHooks();
-                    startKeepAlive();
-
-                    dumpDefaults();
-                    probeStoreKit();
-                    probeMainClasses();
-
-                    L(@"");
-                    L(@"=== Gamma classes method scan ===");
-                    for (NSString *c in @[@"PurchaseOperations",
-                                          @"GammaProMemberView",
-                                          @"GammaSupporterView",
-                                          @"ProSettingsView"]) {
-                        NSString *full = [@"_TtC5Gamma" stringByAppendingFormat:@"%lu%@",
-                                          (unsigned long)c.length, c];
-                        dumpClassMethods(full);
-                    }
-
-                    L(@"ready");
-                } @catch (NSException *e) {
-                    L(@"EXCEPTION: %@ — %@", e.name, e.reason);
-                }
-
+                @try { seedDefaults(); } @catch (NSException *e) {}
+                L(@"ready");
                 flushLog();
             }
         });
+
+        // 定时保活
+        dispatch_source_t t = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
+                                                     dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+        if (t) {
+            dispatch_source_set_timer(t, dispatch_time(DISPATCH_TIME_NOW, 20ull * NSEC_PER_SEC),
+                                      60ull * NSEC_PER_SEC, 20ull * NSEC_PER_SEC);
+            dispatch_source_set_event_handler(t, ^{
+                @try { seedDefaults(); } @catch (NSException *e) {}
+                flushLog();
+            });
+            dispatch_resume(t);
+        }
     }
 }
