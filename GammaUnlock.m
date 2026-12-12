@@ -39,7 +39,9 @@
 #import <UIKit/UIKit.h>
 #import <dlfcn.h>
 #import <mach-o/dyld.h>
-#import <sys/mman.h>
+#import <stdlib.h>
+#import <unistd.h>
+#import <stdarg.h>
 #import <string.h>
 
 #define LOG(fmt, ...) NSLog(@"[GammaUnlock] " fmt, ##__VA_ARGS__)
@@ -100,36 +102,7 @@ static void seedDefaults(void) {
     [d synchronize];
 }
 
-#pragma mark - 函数级 inline hook（ARM64）
-
-// 在目标函数入口写：ldr x16, #8 ; br x16 ; <8字节绝对地址>
-// 共 16 字节，覆盖函数序言。
-static BOOL patchFunctionEntry(void *target, void *replacement, unsigned char *saved) {
-    if (!target || !replacement) return NO;
-
-    uintptr_t page = (uintptr_t)target & ~(uintptr_t)0xFFF;
-    if (mprotect((void *)page, 0x4000, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
-        L(@"mprotect failed for %p (errno %d)", target, errno);
-        return NO;
-    }
-
-    unsigned char *p = (unsigned char *)target;
-    if (saved) memcpy(saved, p, 16);
-
-    // ldr x16, #8   -> 0x58000050
-    uint32_t ldr = 0x58000050;
-    // br x16        -> 0xD61F0200
-    uint32_t br  = 0xD61F0200;
-    memcpy(p, &ldr, 4);
-    memcpy(p + 4, &br, 4);
-    uint64_t addr = (uint64_t)replacement;
-    memcpy(p + 8, &addr, 8);
-
-    __builtin___clear_cache((char *)p, (char *)p + 16);
-    return YES;
-}
-
-#pragma mark - StoreKit 2 探测 + patch 尝试
+#pragma mark - StoreKit 2 探测
 
 typedef struct {
     const char *name;
