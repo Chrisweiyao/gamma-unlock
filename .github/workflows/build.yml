@@ -7,31 +7,51 @@ on:
 
 jobs:
   build:
-    runs-on: macos-14
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Show toolchain
+      - name: Install toolchain
         run: |
-          xcodebuild -version
-          xcrun --sdk iphoneos --show-sdk-version
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld llvm xz-utils file curl
+          clang --version
+          ld.lld --version
 
-      - name: Install ldid
+      - name: Fetch iOS SDK
         run: |
-          brew install ldid || true
-          which ldid || echo "ldid missing"
+          set -e
+          curl -fL -o sdk.tar.xz \
+            https://github.com/theos/sdks/releases/download/master-146e41f/iPhoneOS15.6.sdk.tar.xz
+          ls -la sdk.tar.xz
+          mkdir -p "$HOME/sdks"
+          tar -xJf sdk.tar.xz -C "$HOME/sdks"
+          SDKROOT="$(find "$HOME/sdks" -maxdepth 2 -name 'iPhoneOS15.6.sdk' -type d | head -1)"
+          if [ -z "$SDKROOT" ]; then echo "SDK not found"; exit 1; fi
+          echo "SDKROOT=$SDKROOT" >> "$GITHUB_ENV"
+          echo "resolved: $SDKROOT"
+          ls "$SDKROOT" | head
+
+      - name: Fetch ldid
+        run: |
+          curl -fL -o ldid \
+            https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus8/ldid_linux_x86_64
+          chmod +x ldid
+          ./ldid -h 2>&1 | head -3 || true
 
       - name: Compile dylib
         run: |
-          xcrun -sdk iphoneos clang \
-            -arch arm64 \
+          set -e
+          clang -target arm64-apple-ios15.0 \
+            -isysroot "$SDKROOT" \
             -dynamiclib \
             -O2 \
             -fobjc-arc \
-            -miphoneos-version-min=15.0 \
+            -fuse-ld=lld \
             -framework Foundation \
             -framework StoreKit \
+            -framework UIKit \
             -o GammaUnlock.dylib \
             GammaUnlock.m
           echo "--- built ---"
@@ -40,13 +60,15 @@ jobs:
 
       - name: Sign dylib
         run: |
-          ldid -S GammaUnlock.dylib
-          ldid -e GammaUnlock.dylib | head -20 || true
+          ./ldid -S GammaUnlock.dylib
+          echo "signed"
+          ./ldid -e GammaUnlock.dylib | head -20 || true
 
-      - name: Verify arch
+      - name: Verify
         run: |
-          xcrun vtool -show-build GammaUnlock.dylib || true
-          xcrun otool -l GammaUnlock.dylib | grep -A3 LC_BUILD_VERSION || true
+          file GammaUnlock.dylib
+          echo "--- load commands ---"
+          llvm-objdump --macho --private-headers GammaUnlock.dylib | head -60 || true
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
