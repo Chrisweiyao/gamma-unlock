@@ -1,0 +1,11 @@
+# 编译产物
+*.dylib
+*.o
+*.a
+
+# 解包的 IPA 工作目录
+gamma_work/
+Payload/
+
+# macOS
+.DS_Store

@@ -1,0 +1,56 @@
+name: build-dylib
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show toolchain
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Install ldid
+        run: |
+          brew install ldid || true
+          which ldid || echo "ldid missing"
+
+      - name: Compile dylib
+        run: |
+          xcrun -sdk iphoneos clang \
+            -arch arm64 \
+            -dynamiclib \
+            -O2 \
+            -fobjc-arc \
+            -miphoneos-version-min=15.0 \
+            -framework Foundation \
+            -framework StoreKit \
+            -o GammaUnlock.dylib \
+            GammaUnlock.m
+          echo "--- built ---"
+          ls -la GammaUnlock.dylib
+          file GammaUnlock.dylib
+
+      - name: Sign dylib
+        run: |
+          ldid -S GammaUnlock.dylib
+          ldid -e GammaUnlock.dylib | head -20 || true
+
+      - name: Verify arch
+        run: |
+          xcrun vtool -show-build GammaUnlock.dylib || true
+          xcrun otool -l GammaUnlock.dylib | grep -A3 LC_BUILD_VERSION || true
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: GammaUnlock-dylib
+          path: GammaUnlock.dylib
+          if-no-files-found: error
